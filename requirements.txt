@@ -3,3 +3,4 @@ cryptg
 aiohttp
 uvloop
 cryptography
+pillow
