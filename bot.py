@@ -8,6 +8,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 from telethon import TelegramClient, events, functions, utils
+from telethon.tl.types import PeerChannel
 from telethon.sessions import StringSession
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -189,6 +190,33 @@ def solve_math(text):
         return None
 
 
+# ================= Giveaway helpers =================
+
+ONLY_MARKED = env("ONLY_MARKED", "0") == "1"
+MARKED = re.compile(r"❓|\bquestion\s*:", re.I)
+
+
+def solve_forex(text):
+    """Pips and profit for XXX/USD questions, calculated without AI."""
+    low = text.lower()
+    if "pip" not in low or not re.search(r"\b(EUR|GBP|AUD|NZD)\s*/?\s*USD\b", text, re.I):
+        return None
+    prices = [float(x) for x in re.findall(r"(?<![\d.])\d\.\d{2,5}(?!\.?\d)", text)
+              if float(x) >= 0.1]
+    if len(prices) != 2:
+        return None
+    short = bool(re.search(r"\b(short position|sells?|sold|goes short)\b", low))
+    move = round((prices[1] - prices[0]) * 10000, 1)
+    if not re.search(r"\b(profit|loss)\b", low):
+        return f"{abs(move):g} pips"
+    lots = re.search(r"(\d+(?:\.\d+)?)\s*(?:standard\s+)?lots?\b", low)
+    if not lots or "mini" in low or "micro" in low:
+        return None
+    money = (-move if short else move) * 10 * float(lots[1])
+    sign = "-" if money < 0 else ""
+    return f"{abs(move):g} pips, {sign}${abs(money):,.0f}"
+
+
 # ================= Exness =================
 
 priv_key = None
@@ -205,6 +233,7 @@ READY = {
     "USOIL": r"\b(usoil|crude|wti|oil)\b",
     "USDJPY": r"usd\s*/?\s*jpy|\byen\b",
     "EURUSD": r"eur\s*/?\s*usd|\beuro\b",
+    "GBPUSD": r"gbp\s*/?\s*usd",
     "USTEC": r"ustec|us\s*tech|nas(daq)?\s*-?\s*100|\bus\s*100\b|\bndx\b",
 }
 READY = {k: re.compile(v, re.I) for k, v in READY.items()}
@@ -394,6 +423,9 @@ async def solve(text):
     answer = solve_math(text)
     if answer:
         return answer, "math"
+    answer = solve_forex(text)
+    if answer:
+        return answer, "forex"
     plan = parse_price(text) if EXNESS else None
     if plan:
         answer = table_hit(plan)
@@ -466,12 +498,18 @@ async def discussion(chat, msg_id):
 
 async def on_post(event):
     t0 = time.perf_counter()
-    if st["mode"] == "off" or not event.is_channel or event.is_group:
+    if st["mode"] == "off" or not (event.is_channel or event.is_group):
         return
     chat = event.chat or await event.get_chat()
     name = f"{getattr(chat, 'title', '')} {getattr(chat, 'username', '') or ''}".lower()
     comment = any(g in name for g in st["groups"])
     targets = list(dict.fromkeys(r["target"] for r in st["routes"] if r["watch"] in name))
+    in_group = event.is_group
+    if in_group:
+        # Only channel posts and anonymous admins, never ordinary members.
+        sender = event.message.from_id
+        if sender is not None and not isinstance(sender, PeerChannel):
+            return
     if not comment and not targets:
         return
     key = (chat.id, event.id)
@@ -480,12 +518,14 @@ async def on_post(event):
 
     text = event.raw_text or ""
     image = has_image(event.message)
+    if ONLY_MARKED and not image and not MARKED.search(text):
+        return
     quick = bool(solve_math(text)) or bool(EXNESS and (p := parse_price(text)) and table_hit(p))
     if not image and not quick and not (
             ANSWER_ALL or "?" in text or (EXNESS and parse_price(text))):
         return
     seen.append(key)
-    disc = spawn(discussion(chat, event.id)) if comment else None
+    disc = spawn(discussion(chat, event.id)) if comment and not in_group else None
 
     reader = "-"
     question = text
@@ -504,6 +544,8 @@ async def on_post(event):
     t2 = time.perf_counter()
 
     async def send_comment():
+        if in_group:
+            return await event.reply(answer)
         d = await disc
         if d:
             try:
