@@ -1,4 +1,4 @@
-import os, re, ast, json, time, base64, hashlib, asyncio, operator, statistics
+import io, os, re, ast, json, time, zlib, base64, hashlib, asyncio, operator, statistics
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -6,9 +6,10 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
+from PIL import Image
 from yarl import URL
 from telethon import TelegramClient, events, functions, utils
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import PeerChannel, ChannelParticipantsAdmins
 from telethon.sessions import StringSession
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -217,6 +218,76 @@ def solve_forex(text):
     return f"{abs(move):g} pips, {sign}${abs(money):,.0f}"
 
 
+# ================= Picture memory and answer bank =================
+
+memory = []          # [fingerprint, question, saved message]
+learning = False
+learn_lock = asyncio.Lock()
+FP_W, FP_H = 320, 128
+
+BANK = [(re.compile(q, re.I), a) for q, a in (
+    (r"what does (a |the )?['\"]?pip['\"]? stand for", "Percentage in point"),
+    (r"(how many units|size).{0,30}\bstandard lot\b", "100,000 units"),
+    (r"(how many units|size).{0,30}\bmini lot\b", "10,000 units"),
+    (r"(how many units|size).{0,30}\bmicro lot\b", "1,000 units"),
+    (r"what does ['\"]?BE['\"]? (mean|stand for)", "Break even"),
+    (r"what does ['\"]?SL['\"]? (mean|stand for)", "Stop loss"),
+    (r"what does ['\"]?TP['\"]? (mean|stand for)", "Take profit"),
+)]
+
+
+def bank_answer(text):
+    low = text.lower()
+    for keys, answer in st.get("qa", []):
+        if all(k in low for k in keys):
+            return answer
+    return next((a for rx, a in BANK if rx.search(text)), None)
+
+
+def fingerprint(data):
+    """Black and white copy of the question area of the picture, as one big number."""
+    im = Image.open(io.BytesIO(data)).convert("L")
+    w, h = im.size
+    im = im.crop((0, int(h * 0.17), w, int(h * 0.58))).resize((FP_W, FP_H), Image.BILINEAR)
+    bits = im.point(lambda v: 255 if v > 110 else 0).convert("1").tobytes()
+    return int.from_bytes(bits, "big")
+
+
+def recall(fp):
+    best = (1.0, None)
+    for known, question, _ in memory:
+        diff = bin(fp ^ known).count("1") / max(bin(fp | known).count("1"), 1)
+        best = min(best, (diff, question), key=lambda x: x[0])
+    total = bin(fp).count("1")
+    return best[1] if total > 200 and best[0] < 0.03 else None
+
+
+async def learn(msg):
+    async with learn_lock:
+        img, _ = await fetch_image(msg)
+        fp = fingerprint(img[0])
+        known = recall(fp)
+        if known:
+            return f"Already learned: {known}"
+        raw, _ = await ask(READ_SYSTEM, READ_PROMPT, img, READ_TOKENS)
+        question = parse_read(raw)
+        if not question or not parse_price(question):
+            return f"Not learned, I couldn't read a price question: {question}"
+        packed = base64.b64encode(zlib.compress(fp.to_bytes(FP_W * FP_H // 8, "big"), 9)).decode()
+        saved = await client.send_message(
+            "me", "FP:" + json.dumps({"q": question, "f": packed}), parse_mode=None)
+        memory.append([fp, question, saved])
+        return f"🧠 Learned #{len(memory)}: **{question}**"
+
+
+async def load_memory():
+    async for m in client.iter_messages("me", search="FP:", limit=100):
+        if m.raw_text.startswith("FP:"):
+            d = json.loads(m.raw_text[3:])
+            fp = int.from_bytes(zlib.decompress(base64.b64decode(d["f"])), "big")
+            memory.append([fp, d["q"], m])
+
+
 # ================= Exness =================
 
 priv_key = None
@@ -420,6 +491,9 @@ def table_hit(plan):
 
 async def solve(text):
     """Returns (answer, source). Never lets the AI guess a market price."""
+    answer = bank_answer(text)
+    if answer:
+        return answer, "bank"
     answer = solve_math(text)
     if answer:
         return answer, "math"
@@ -475,6 +549,10 @@ async def read_image(msg):
     img, small = await fetch_image(msg)
     if not img:
         return None, "-"
+    if memory:
+        known = recall(fingerprint(img[0]))
+        if known:
+            return known, "memory"
     raw, who = await ask(READ_SYSTEM, READ_PROMPT, img, READ_TOKENS)
     if not raw and small:
         img, _ = await fetch_image(msg, False)
@@ -496,6 +574,22 @@ async def discussion(chat, msg_id):
         return None
 
 
+admins = {}      # group id -> (time, admin ids)
+
+
+async def is_admin(event):
+    cached = admins.get(event.chat_id)
+    if not cached or time.time() - cached[0] > 600:
+        try:
+            people = await client.get_participants(await event.get_input_chat(),
+                                                   filter=ChannelParticipantsAdmins())
+            cached = admins[event.chat_id] = (time.time(), {u.id for u in people})
+        except Exception as e:
+            errors["group"] = f"can't read admins: {str(e)[:120]}"
+            return False
+    return event.sender_id in cached[1]
+
+
 async def on_post(event):
     t0 = time.perf_counter()
     if st["mode"] == "off" or not (event.is_channel or event.is_group):
@@ -505,13 +599,14 @@ async def on_post(event):
     comment = any(g in name for g in st["groups"])
     targets = list(dict.fromkeys(r["target"] for r in st["routes"] if r["watch"] in name))
     in_group = event.is_group
-    if in_group:
-        # Only channel posts and anonymous admins, never ordinary members.
-        sender = event.message.from_id
-        if sender is not None and not isinstance(sender, PeerChannel):
-            return
     if not comment and not targets:
         return
+    if in_group:
+        # Channel posts, anonymous admins and named admins, never ordinary members.
+        sender = event.message.from_id
+        if sender is not None and not isinstance(sender, PeerChannel) and not await is_admin(event):
+            errors["group"] = f"skipped a post in {name.strip()[:30]}: sender is not an admin"
+            return
     key = (chat.id, event.id)
     if key in seen:
         return
@@ -520,7 +615,7 @@ async def on_post(event):
     image = has_image(event.message)
     if ONLY_MARKED and not image and not MARKED.search(text):
         return
-    quick = bool(solve_math(text)) or bool(EXNESS and (p := parse_price(text)) and table_hit(p))
+    quick = bool(bank_answer(text) or solve_math(text)) or bool(EXNESS and (p := parse_price(text)) and table_hit(p))
     if not image and not quick and not (
             ANSWER_ALL or "?" in text or (EXNESS and parse_price(text))):
         return
@@ -572,7 +667,8 @@ async def on_post(event):
 # ================= Saved Messages control panel =================
 
 HELP = ("Commands: /add watching, target | /remove watching | /clear | /run | /close | "
-        "/exness USTEC | /list | /addgroup name | /removegroup name | /ready | /dc | /ai")
+        "/exness USTEC | /list | /addgroup name | /removegroup name | /ready | /dc | /ai\n\n"
+        "Extra: /learn | /learned | /forget 1 | /qa word1, word2 = answer | /qaclear")
 
 
 def norm(s):
@@ -592,7 +688,7 @@ async def load():
     async for m in client.iter_messages("me", search="CONFIG:", limit=20):
         if m.raw_text.startswith("CONFIG:"):
             data = json.loads(m.raw_text[7:])
-            st.update(routes=data.get("routes", []), mode=data.get("mode", "on"),
+            st.update(qa=data.get("qa", []), routes=data.get("routes", []), mode=data.get("mode", "on"),
                       groups=data.get("groups", data.get("comment", [])))
             cfg_msg = m
             return
@@ -612,6 +708,28 @@ async def save():
 
 
 async def run_command(cmd, arg):
+    global learning
+    if cmd == "/learn":
+        learning = arg.lower() != "off"
+        return ("🧠 Learning ON. Send or forward the question pictures here, then /learn off."
+                if learning else f"Learning off. {len(memory)} pictures saved.")
+    if cmd == "/learned":
+        return "\n".join(f"{i}. {m[1]}" for i, m in enumerate(memory, 1)) or "Nothing learned yet."
+    if cmd == "/forget" and arg.isdigit() and 0 < int(arg) <= len(memory):
+        item = memory.pop(int(arg) - 1)
+        await item[2].delete()
+        return f"Forgot: {item[1]}"
+    if cmd == "/qa" and "=" in arg:
+        keys, _, value = arg.partition("=")
+        keys = [k.strip().lower() for k in keys.split(",") if k.strip()]
+        if keys and value.strip():
+            st.setdefault("qa", []).append([keys, value.strip()])
+            await save()
+            return f"Saved: {', '.join(keys)} → {value.strip()}"
+    if cmd == "/qaclear":
+        st["qa"] = []
+        await save()
+        return "Your saved answers are cleared."
     words = [norm(w) for w in re.split(r"\s*(?:->|,|>)\s*|\s+", arg) if w]
     if cmd in ("/help", "/start"):
         return HELP
@@ -668,7 +786,12 @@ async def run_command(cmd, arg):
             monday = day - timedelta(days=day.weekday())
             rows = [r for r in TABLE[k][1] if r[0] >= monday]
             lines.append(f"{k}: H {price_value(rows, k, 'high')} · L {price_value(rows, k, 'low')}")
-        return "**This week**\n" + "\n".join(lines)
+        ready = []
+        for i, m in enumerate(memory, 1):
+            plan = parse_price(m[1])
+            ready.append(f"{i}. {m[1]} → {plan and table_hit(plan) or 'not ready'}")
+        return ("**This week**\n" + "\n".join(lines)
+                + f"\n\n**Learned pictures: {len(memory)}**\n" + "\n".join(ready))
     elif cmd == "/exness":
         if not EXNESS:
             return "Exness keys are not set."
@@ -692,6 +815,12 @@ async def run_command(cmd, arg):
 
 async def on_command(event):
     text = (event.raw_text or "").strip()
+    if learning and has_image(event.message):
+        try:
+            await event.reply(await learn(event.message))
+        except Exception as e:
+            await event.reply(f"⚠️ {e}")
+        return
     if not text.startswith("/"):
         return
     cmd, _, arg = text.partition(" ")
@@ -745,6 +874,7 @@ async def main():
         print("SESSION_STRING is invalid: create a new one and update it in Render.")
         await asyncio.sleep(600)
     await load()
+    await load_memory()
     client.add_event_handler(on_command, events.NewMessage(chats="me"))
     client.add_event_handler(on_post, events.NewMessage(incoming=True))
     spawn(keep_warm())
