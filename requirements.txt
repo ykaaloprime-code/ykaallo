@@ -1,4 +1,5 @@
 telethon
-requests
-cryptography
 cryptg
+aiohttp
+uvloop
+cryptography
